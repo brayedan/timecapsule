@@ -1,11 +1,12 @@
 name: timecapsule
-version: "0.1.1"
+version: "0.2.0"
 manifest_version: 2
 api_version: 1
-requires_hermes: ">=0.23.0"
+requires_hermes: ">=0.23.4"
 license: MIT
-description: "Sealed messages for later: seal a note so it cannot be read until its release condition is met (a date, N days of silence, or the sealer's explicit release), with a grace ladder and slow, announced deletion. Local-only, stdlib only, no network."
-tags: [time-capsule, dead-man-switch, messages, privacy, local-first]
+homepage: https://github.com/brayedan/timecapsule
+description: "Cryptographically sealed messages for later: seal notes and attachments encrypted at rest until a release condition is met (a date, N days of silence, or the sealer's explicit release), with a grace ladder and slow, announced deletion. Local-only, stdlib only, no network."
+tags: [time-capsule, dead-man-switch, messages, privacy, encryption, local-first]
 provides_tools:
   - timecapsule_seal
   - timecapsule_list
@@ -14,9 +15,22 @@ provides_tools:
   - timecapsule_restore
   - timecapsule_reseal
   - timecapsule_status
+  - timecapsule_search
+  - timecapsule_export
+  - timecapsule_import
 config_schema:
   timecapsule_root:
     type: str
     default: ""
     label: "Capsule store root"
-    description: "Directory holding store.json. Empty = the plugin's own data directory."
+    description: "Directory holding store.json and .timecapsule.key. Empty = the plugin's own data directory."
+  master_key:
+    type: secret
+    env: TIMECAPSULE_MASTER_KEY
+    label: "Vault master key (optional)"
+    description: "Optional 64-char hex 256-bit master key for vault-mode capsules. Leave blank to auto-generate a local .timecapsule.key file."
+  strict_clock_guard:
+    type: bool
+    default: true
+    label: "Strict clock-rollback guard"
+    description: "Hold date/silence releases if the system clock jumps backward by more than 5 minutes until explicitly acknowledged."

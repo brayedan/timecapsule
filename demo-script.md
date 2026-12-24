@@ -1,92 +1,74 @@
-# Demo script — hermes-timecapsule (<90s)
+# Demo script — hermes-timecapsule (< 90 s)
 
-**Setup (before recording):** plugin installed and enabled on Arca.
-Run `hermes plugins disable timecapsule` + `hermes plugins enable
-timecapsule` first — the gateway drops toolsets and `-t` goes stale
-otherwise (the town-square lesson). Use model
-`mistralai/mistral-small-3.1-24b-instruct` (verified working on Arca).
-One-shot sessions: `hermes -z "..." -t timecapsule`.
+**Setup (before recording):** plugin installed and enabled in your Hermes install
+(`hermes plugins enable timecapsule`). If a one-shot session does not see the tools, run
+`hermes plugins disable timecapsule` then `hermes plugins enable timecapsule` first — the
+gateway can drop toolsets between sessions and `-t` goes stale. Use any tool-calling model
+you have configured. One-shot sessions: `hermes -z "..." -t timecapsule`.
 
-**Gate checklist:** install ✓ · real demo (this script) · security
-review ✓ (`SECURITY.md`) · release readiness (README + this script) ·
-owner eyes-on ☐.
+No live clock is needed for a recording: `python demo/run_demo.py` replays the same four
+beats deterministically with an injected clock and prints the transcript, so you can show
+the real behaviour (including time passing) without waiting days.
 
-## Shot 1 — Seal it (0–25s)
+## Shot 1 — Seal it (0–25 s)
 
-Narration: "A message for later. I seal it to open after the Forge
-deadline — and I seal a second one that only I can release."
-
-Commands (one-shot session 1):
+Narration: "A message for later. I seal one to open on a date, and a second one that only I
+can release."
 
 ```
-hermes -z "Seal a capsule with message 'Forge result: we won, and the gate held' with release_condition date, release_date 2026-11-11T15:00:00Z, grace_days 0, label 'forge-result', author hyperion. Then seal a second capsule with message 'The sealer's note' with release_condition manual, grace_days 0, author hyperion, label 'sealer-note'. Report both capsule ids." -t timecapsule
+hermes -z "Seal a capsule with message 'Launch result: we shipped' with release_condition date, release_date <a date 2 days from now, ISO 8601 UTC>, grace_days 0, label 'launch-result', author alice. Then seal a second capsule with message 'A note to future me' with release_condition manual, grace_days 0, author alice, label 'future-me'. Report both capsule ids." -t timecapsule
 ```
 
-Expected: `cap-0001` sealed (date 2026-11-11T15:00:00Z), `cap-0002`
-sealed (manual). Neither call shows the content back.
+Expected: `cap-0001` sealed (date), `cap-0002` sealed (manual). Neither call shows the content back.
 
-## Shot 2 — Try to open early: refused (25–50s)
+## Shot 2 — Try to open early: refused (25–50 s)
 
-Narration: "It is not time. The plugin refuses — and tells me
-exactly why."
+Narration: "It is not time. The plugin refuses — and says exactly why."
 
 ```
 hermes -z "Open cap-0001. Then list the capsules and show me the metadata only." -t timecapsule
 ```
 
-Expected: open refuses — "sealed until 2026-11-11T15:00:00Z".
-The list shows id, label, condition, status — and no content
-anywhere on screen.
+Expected: open refuses ("sealed until <the date>"). The list shows id, label, condition,
+status — and no content anywhere on screen.
 
-## Shot 3 — Release and open (50–75s)
+## Shot 3 — Release and open (50–75 s)
 
-Narration: "The manual capsule is mine to release. I open it — and
-there is the message, only now."
+Narration: "The manual capsule is mine to release. I open it — and there is the message, only now."
 
 ```
-hermes -z "Open cap-0002 as author hyperion. Then show the store status." -t timecapsule
+hermes -z "Open cap-0002 as author alice. Then show the store status." -t timecapsule
 ```
 
-Expected: `{"ok": true, "content": "The sealer's note", ...}` and
-status counts `open: 1, sealed: 1`.
+Expected: `{"ok": true, "content": "A note to future me", ...}` and status counts
+`open: 1, sealed: 1`.
 
-## Shot 4 — Delete is slow and announced (75–89s)
+## Shot 4 — Delete is slow and announced (75–89 s)
 
-Narration: "Deletion is not a wipe. It counts down — and when it
-ends, the deletion is announced forever."
+Narration: "Deletion is not a wipe. It counts down — and when it ends, the deletion is announced
+forever."
 
 ```
 hermes -z "Delete cap-0001 with delete_days 1. Show the status, and confirm it is pending-deletion, not gone." -t timecapsule
 ```
 
-Expected: `status: pending-deletion, delete_after: <tomorrow>`,
-note "restore within 1 days or it is deleted and announced".
-(The full countdown-expiry announcement is covered by the unit test
-`test_delete_countdown_expiry_announces`, which advances a fake clock
-1 day and shows the capsule gone and the deletion logged — a real
-24-hour wait is not demoable in 90 seconds, and the test is the
-honest evidence for that beat.)
+Expected: `status: pending-deletion`, a `delete_after` one day out, and a note that the capsule
+can be restored within 1 day or it is deleted and announced. A real 24-hour wait is not
+demoable in 90 s: `python demo/run_demo.py` advances an injected clock past the countdown and
+prints the permanent deletion announcement — the honest evidence for that beat (the unit test
+`test_delete_countdown_expiry_announces` covers it too).
 
 ## What this proves
 
 1. Seal works (two conditions, two capsules).
 2. Sealed means sealed — early open is refused with the reason.
 3. List shows metadata only, never content.
-4. Release works — manual open by the sealer returns the content.
-5. Deletion is a countdown, not an instant, and the announcement
-   mechanism is exercised by the test suite.
+4. Release works — a manual capsule opens for the sealer and returns the content.
+5. Deletion is a countdown, not an instant, and the announcement is exercised end to end.
 
-## Tab eyes-on (separate step — not in the 90s)
+## Dashboard check (separate from the 90 s)
 
-The four shots above already run 89s, so the dashboard tab is its
-own eyes-on, not a fifth shot. Open the **Time Capsule** tab
-(`/timecapsule`):
-
-1. `cap-0001` ("forge-result", sealed to 2026-11-11T15:00:00Z) shows
-   metadata only — label, status, condition, countdown — and no
-   content, and no Release button.
-2. `cap-0002` ("sealer-note", open) shows its content in the detail
-   view.
-3. Seal a capsule from the form (date condition, grace 0) and watch
-   it appear in the list.
-4. The header states the seal is access control, not cryptography.
+Open the **Time Capsule** tab (`/timecapsule`): the date capsule shows metadata only — label,
+status, condition, countdown — and no content, no Release button; the opened capsule shows its
+content in the detail view; sealing from the form adds a row; the header states the seal is
+access control, not cryptography.

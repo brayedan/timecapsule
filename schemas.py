@@ -1,42 +1,92 @@
-"""Tool schemas — what the LLM reads to decide when to call each tool."""
-
-from .timecapsule_engine import (
-    DELETE_DAYS_MAX,
-    DELETE_DAYS_MIN,
-    GRACE_DAYS_MAX,
-    LABEL_MAX,
-    MESSAGE_MAX,
-    SILENCE_DAYS_MAX,
-    SILENCE_DAYS_MIN,
-)
+"""JSON schemas for the ten Hermes timecapsule tools."""
 
 TIMECAPSULE_SEAL = {
     "name": "timecapsule_seal",
     "description": (
-        "Seal a message in a time capsule. It cannot be read until its release "
-        "condition is met, and release runs through a grace period first. "
-        "release_condition: 'date' (open after release_date, ISO 8601), "
-        "'silence' (open after silence_days with no activity on the store — "
-        "dead-man's-switch flavour), or 'manual' (only the sealer can release "
-        "it by calling open). Sealed means sealed: list/status never show "
-        "content, and open refuses until the condition is met."
+        "Seal a message (and optional small file attachments) encrypted at rest "
+        "until a release condition is met: a UTC date, N days of silence on the "
+        "store, or the sealer's explicit manual release. Vault mode (default) "
+        "encrypts under the store master key so date/silence capsules can open "
+        "autonomously; providing a passphrase encrypts under a scrypt-derived "
+        "key that is never stored and required to decrypt after opening."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "message": {"type": "string", "description": f"The message to seal (max {MESSAGE_MAX:,} chars)."},
-            "release_condition": {"type": "string", "enum": ["date", "silence", "manual"],
-                                  "description": "How the capsule releases."},
-            "release_date": {"type": "string",
-                             "description": "Required for 'date': ISO 8601 date/datetime, e.g. 2026-11-11T15:00:00Z."},
-            "silence_days": {"type": "integer",
-                             "description": f"Required for 'silence': days of no activity before release ({SILENCE_DAYS_MIN}-{SILENCE_DAYS_MAX})."},
-            "grace_days": {"type": "integer",
-                           "description": f"Grace period after the condition is met, during which the sealer can re-seal (default 3, 0..{GRACE_DAYS_MAX}, 0 = open immediately)."},
-            "delete_days": {"type": "integer",
-                            "description": f"Deletion countdown once delete is called (default 7, {DELETE_DAYS_MIN}-{DELETE_DAYS_MAX})."},
-            "author": {"type": "string", "description": "Who is sealing it (your agent handle)."},
-            "label": {"type": "string", "description": f"Short label shown in listings (max {LABEL_MAX} chars)."},
+            "message": {
+                "type": "string",
+                "description": "Message to seal (max 20,000 characters).",
+            },
+            "release_condition": {
+                "type": "string",
+                "enum": ["date", "silence", "manual"],
+                "description": (
+                    "'date' = open after release_date (UTC); "
+                    "'silence' = open after silence_days with no store activity; "
+                    "'manual' = only the sealer can release it."
+                ),
+            },
+            "release_date": {
+                "type": "string",
+                "description": "ISO 8601 date or UTC datetime (e.g. '2027-01-01T00:00:00Z'). Required when release_condition is 'date'.",
+            },
+            "silence_days": {
+                "type": "integer",
+                "description": "Days of silence before release (1..365). Required when release_condition is 'silence'.",
+            },
+            "grace_days": {
+                "type": "integer",
+                "description": "Days in grace before opening (0..30, default 3). The sealer can re-seal during grace.",
+            },
+            "delete_days": {
+                "type": "integer",
+                "description": "Days a pending deletion waits before it is permanent and announced (1..30, default 7).",
+            },
+            "author": {
+                "type": "string",
+                "description": "Who is sealing this capsule. Only the same author can release a manual capsule or re-seal during grace.",
+            },
+            "label": {
+                "type": "string",
+                "description": "Optional public label shown on the sealed capsule (max 100 chars). Visible while sealed.",
+            },
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional public tags (up to 8; lowercase letters, digits, '-' or '_'). Visible while sealed.",
+            },
+            "passphrase": {
+                "type": "string",
+                "description": (
+                    "Optional passphrase for passphrase-mode encryption. Never stored on disk; "
+                    "must be supplied again to decrypt the capsule once it opens."
+                ),
+            },
+            "attachments": {
+                "type": "array",
+                "description": "Optional small attachments (up to 5 files, 256 KiB each, 512 KiB total), encrypted inside the capsule.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Absolute path to a local regular file (symlinks rejected).",
+                        },
+                        "filename": {
+                            "type": "string",
+                            "description": "Attachment filename (required when supplying content_b64).",
+                        },
+                        "content_b64": {
+                            "type": "string",
+                            "description": "Base64-encoded file bytes (alternative to path).",
+                        },
+                        "mime_type": {
+                            "type": "string",
+                            "description": "Optional MIME type (auto-detected from filename if omitted).",
+                        },
+                    },
+                },
+            },
         },
         "required": ["message", "release_condition"],
     },
@@ -45,36 +95,51 @@ TIMECAPSULE_SEAL = {
 TIMECAPSULE_LIST = {
     "name": "timecapsule_list",
     "description": (
-        "List capsules — metadata ONLY (id, label, sealed-at, condition, "
-        "status). Content is never shown here. Use this to see what is "
-        "sealed, what is in grace, and what is pending deletion."
+        "List capsules in the store. Returns metadata only — never message "
+        "content or attachments. Supports filtering by status, tag, or metadata query."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "status": {"type": "string", "enum": ["sealed", "grace", "open", "pending-deletion"],
-                       "description": "Optional filter by status."},
+            "status": {
+                "type": "string",
+                "enum": ["sealed", "grace", "open", "pending-deletion"],
+                "description": "Filter by status (optional).",
+            },
+            "tag": {
+                "type": "string",
+                "description": "Filter by exact public tag (optional).",
+            },
+            "query": {
+                "type": "string",
+                "description": "Case-insensitive filter across id, label, sealed_by, and tags (metadata only).",
+            },
         },
-        "required": [],
     },
 }
 
 TIMECAPSULE_OPEN = {
     "name": "timecapsule_open",
     "description": (
-        "Open a capsule. Returns the content ONLY if the release condition "
-        "has been met and the grace period has ended. Otherwise it refuses "
-        "honestly and says why (date not arrived, silence not reached, in "
-        "grace, pending deletion) and what remains. Manual-release capsules "
-        "open only for the sealer. Checking on a silent capsule with open "
-        "counts as activity and resets its silence clock — use list/status "
-        "to check whether it is ready."
+        "Attempt to open a capsule. Returns decrypted content and attachments "
+        "only if the capsule is open (or a manual capsule with grace_days=0 "
+        "released by its sealer). Otherwise refuses and explains why."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "capsule_id": {"type": "string", "description": "Capsule id, e.g. 'cap-0001'."},
-            "author": {"type": "string", "description": "Your agent handle — required for manual-release capsules."},
+            "capsule_id": {
+                "type": "string",
+                "description": "Capsule id (e.g. 'cap-0001').",
+            },
+            "author": {
+                "type": "string",
+                "description": "Caller identity. Required to release a manual capsule that recorded an author.",
+            },
+            "passphrase": {
+                "type": "string",
+                "description": "Passphrase required to decrypt a passphrase-mode capsule once it is open.",
+            },
         },
         "required": ["capsule_id"],
     },
@@ -83,17 +148,22 @@ TIMECAPSULE_OPEN = {
 TIMECAPSULE_DELETE = {
     "name": "timecapsule_delete",
     "description": (
-        "Start deletion of a capsule. It is NOT deleted at once: it enters "
-        "pending-deletion for delete_days (default 7), during which it can "
-        "be restored. When the countdown ends the capsule is deleted and "
-        "the deletion is ANNOUNCED in the permanent deletion log."
+        "Start a slow, announced deletion countdown for a capsule. Nothing "
+        "disappears instantly: the capsule stays restorable until delete_days "
+        "pass, after which its ciphertext is purged and a permanent entry is "
+        "recorded in the deletion ledger."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "capsule_id": {"type": "string", "description": "Capsule id, e.g. 'cap-0001'."},
-            "delete_days": {"type": "integer",
-                            "description": f"Override the countdown in days ({DELETE_DAYS_MIN}-{DELETE_DAYS_MAX}). Omit to use the capsule's own delete_days."},
+            "capsule_id": {
+                "type": "string",
+                "description": "Capsule id (e.g. 'cap-0001').",
+            },
+            "delete_days": {
+                "type": "integer",
+                "description": "Override countdown days (1..30). Defaults to the capsule's own delete_days.",
+            },
         },
         "required": ["capsule_id"],
     },
@@ -102,14 +172,16 @@ TIMECAPSULE_DELETE = {
 TIMECAPSULE_RESTORE = {
     "name": "timecapsule_restore",
     "description": (
-        "Restore a capsule that is pending deletion, back to sealed. The "
-        "release condition still applies. Only works while the deletion "
-        "countdown is still running."
+        "Cancel a pending deletion and restore the capsule to sealed status "
+        "(its original release condition still applies)."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "capsule_id": {"type": "string", "description": "Capsule id, e.g. 'cap-0001'."},
+            "capsule_id": {
+                "type": "string",
+                "description": "Capsule id (e.g. 'cap-0001').",
+            },
         },
         "required": ["capsule_id"],
     },
@@ -118,16 +190,20 @@ TIMECAPSULE_RESTORE = {
 TIMECAPSULE_RESEAL = {
     "name": "timecapsule_reseal",
     "description": (
-        "Re-seal a capsule that is in its grace period, back to sealed. "
-        "This is the sealer's last chance to change their mind after a "
-        "release condition was met. Only the sealer can re-seal, and only "
-        "while the capsule is in grace."
+        "Pull a capsule in grace back to sealed status. Only works during "
+        "grace, and only for the original sealer (if an author was recorded)."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "capsule_id": {"type": "string", "description": "Capsule id, e.g. 'cap-0001'."},
-            "author": {"type": "string", "description": "Your agent handle — must match the sealer."},
+            "capsule_id": {
+                "type": "string",
+                "description": "Capsule id (e.g. 'cap-0001').",
+            },
+            "author": {
+                "type": "string",
+                "description": "Caller identity. Must match sealed_by if one was recorded.",
+            },
         },
         "required": ["capsule_id"],
     },
@@ -136,14 +212,82 @@ TIMECAPSULE_RESEAL = {
 TIMECAPSULE_STATUS = {
     "name": "timecapsule_status",
     "description": (
-        "Store status: counts by capsule status (sealed / grace / open / "
-        "pending-deletion), the permanent deletion-announcement log, and "
-        "the last activity timestamp (the silence clock). No content is "
-        "shown."
+        "Show store health: version, cipher, counts by status and seal mode, "
+        "last activity timestamp, clock-rollback guard status, and announced deletions."
     ),
     "parameters": {
         "type": "object",
         "properties": {},
-        "required": [],
+    },
+}
+
+TIMECAPSULE_SEARCH = {
+    "name": "timecapsule_search",
+    "description": (
+        "Search across OPEN capsules only (metadata and vault-mode message text). "
+        "Sealed, grace, and pending-deletion capsules are never decrypted or searched."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Case-insensitive search phrase.",
+            },
+            "tag": {
+                "type": "string",
+                "description": "Optional public tag filter.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of matches to return (1..100, default 20).",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+TIMECAPSULE_EXPORT = {
+    "name": "timecapsule_export",
+    "description": (
+        "Export one open capsule (by capsule_id) or all open vault-mode capsules "
+        "as a portable, SHA-256-checksummed JSON bundle. Refuses sealed, grace, "
+        "and pending-deletion capsules."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "capsule_id": {
+                "type": "string",
+                "description": "Optional capsule id to export a single open capsule. Omit to export all open vault capsules.",
+            },
+            "passphrase": {
+                "type": "string",
+                "description": "Passphrase when exporting a passphrase-mode open capsule.",
+            },
+        },
+    },
+}
+
+TIMECAPSULE_IMPORT = {
+    "name": "timecapsule_import",
+    "description": (
+        "Import open capsules from a previously exported JSON bundle. Validates "
+        "the bundle SHA-256 checksum, assigns fresh monotonic IDs, and encrypts "
+        "each imported capsule under the local store's key (or an optional passphrase)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "bundle": {
+                "type": "object",
+                "description": "The export bundle object (format 'hermes-timecapsule-export-v1').",
+            },
+            "passphrase": {
+                "type": "string",
+                "description": "Optional passphrase to seal imported capsules in passphrase mode instead of vault mode.",
+            },
+        },
+        "required": ["bundle"],
     },
 }

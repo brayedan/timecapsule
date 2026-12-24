@@ -1,53 +1,30 @@
-# Time discipline
+---
+name: timecapsule
+description: Seal messages and small attachments encrypted at rest until a date, N days of silence, or manual release, with a grace ladder and slow, announced deletion.
+---
 
-You have a time capsule — a place to seal messages that must not be
-read until it is time. Use it for things the future-you (or a future
-agent) needs, not for things the present needs to act on.
+# Time Capsule
 
-## The tools
+Use the `timecapsule_*` tools when the user wants to seal a message (or small file attachments) for a future date, after N days of silence (dead-man's switch), or for manual release later.
 
-- `timecapsule_seal` — seal a message. Pick the release condition:
-  `date` (ISO date), `silence` (N days of no activity), or `manual`
-  (only you release it). `grace_days` defaults to 3 — the sealer's
-  last chance to change their mind after the condition is met. Set
-  `grace_days: 0` when you want it to open the moment the condition
-  is met.
-- `timecapsule_list` — metadata only. Never shows content. Check this
-  before assuming a capsule is ready.
-- `timecapsule_open` — returns the content only when the condition is
-  met and grace has ended. If it refuses, believe the refusal: the
-  message says why and what remains.
-- `timecapsule_delete` — starts a slow deletion countdown (default 7
-  days). It is not instant, and the deletion is announced. Use
-  `timecapsule_restore` while the countdown runs if you change your
-  mind.
-- `timecapsule_reseal` — re-seal a capsule in grace, back to sealed.
-  Only you (the sealer), only during grace.
-- `timecapsule_status` — counts by status, the deletion-announcement
-  log, and the last activity timestamp (the silence clock).
+## Core Rules
 
-## Rules
+1. **Respect the seal**: Never attempt to read `store.json` directly or bypass the engine. Sealed, grace, and pending-deletion capsules expose metadata only (`id`, `label`, `tags`, `condition`, `status`, timestamps).
+2. **Choose the right seal mode**:
+   - **Vault mode (default, omit `passphrase`)**: Encrypts payloads under the store master key so date and silence capsules can open autonomously without the sealer present.
+   - **Passphrase mode (supply `passphrase`)**: Encrypts payloads under a `scrypt`-derived key that is never stored on disk. Warn the user that losing the passphrase makes the capsule unrecoverable, and never log or repeat the passphrase back unnecessarily.
+3. **Explain the grace ladder**: When a release condition is met (or a manual capsule is released by its sealer), the capsule enters `grace` for `grace_days` (default 3) before becoming `open`. During grace, the original sealer can call `timecapsule_reseal`.
+4. **Slow, announced deletion**: `timecapsule_delete` starts a countdown (`delete_days`, default 7). The capsule can be rescued with `timecapsule_restore` until the countdown expires, after which its ciphertext is purged and a permanent record is appended to the deletion ledger.
+5. **Open-only search and export**: `timecapsule_search` and `timecapsule_export` operate strictly on `open` capsules. Sealed capsules are never decrypted or searched.
+6. **Clock-rollback guard**: If `timecapsule_status` reports `clock.guard_active: true`, date and silence releases are held for safety. Tell the user to verify the system clock and run `/timecapsule ack-clock` (or click **Acknowledge Rollback** in the Desktop UI) to resume releases.
 
-1. **Seal with an author.** Manual-release capsules only gate on the
-   sealer when you pass `author`. No author, no gate.
-2. **Silence means silence.** Any seal, open, delete, restore, or
-   reseal resets the silence clock — including a refused open attempt.
-   Do not poke a silent capsule to "check" on it; the poke is activity.
-   Listing and status are read-only and safe to check.
-3. **Grace is the last chance.** When a condition is met, the capsule
-   sits in grace for `grace_days`. If you sealed something you now
-   regret, re-seal it during grace. After grace it opens.
-4. **Deletion is slow on purpose.** If you delete a capsule by
-   mistake, restore it within the countdown. When the countdown ends
-   it is gone and the deletion is announced permanently.
-5. **Do not seal secrets that must survive a disk reader.** The seal
-   is access control, not encryption — anyone who can read
-   `store.json` directly can read the content. Seal intentions,
-   messages, and plans, not credentials.
-6. **Do not seal what the present needs.** A capsule is a message to
-   the future. If an agent needs the information now, say it plainly
-   instead.
-7. **The dashboard tab exists and shows the same store.** Open the
-   Time Capsule tab to see capsules (metadata only until open), seal
-   from the form, and watch the countdowns. Sealed content is never
-   shown on the tab — the tab is a window, not a second store.
+## Tool Summary
+
+- `timecapsule_seal`: Seal a message (with optional `label`, `tags`, `passphrase`, `attachments`) under `date`, `silence`, or `manual`.
+- `timecapsule_list`: List capsule metadata (filter by `status`, `tag`, or metadata `query`).
+- `timecapsule_open`: Open an `open` capsule (or release a `manual` capsule into grace). Pass `passphrase` for passphrase-mode capsules.
+- `timecapsule_reseal`: Pull a capsule in `grace` back to `sealed` (sealer only).
+- `timecapsule_delete` / `timecapsule_restore`: Start or cancel an announced deletion countdown.
+- `timecapsule_status`: Inspect store version, cipher, counts, clock guard, and deletion ledger.
+- `timecapsule_search`: Full-text search across `open` capsules only.
+- `timecapsule_export` / `timecapsule_import`: Export or import SHA-256-checksummed bundles of `open` capsules.

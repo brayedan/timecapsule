@@ -1,556 +1,464 @@
-/* Time Capsule dashboard tab — the human layer for sealed messages.
-   Plain IIFE, no build step. React comes from the Hermes plugin SDK.
-   Reads the same store.json the agent tools use, via
-   /api/plugins/timecapsule/. The seal rule, enforced by the backend:
-   this tab NEVER shows the content of a sealed capsule — metadata
-   only, until the capsule is open. Actions go through the engine's
-   own methods; no button is offered for anything the capsule's state
-   does not allow.
+/* Legacy Hermes web-dashboard tab for hermes-timecapsule (v0.2.0).
+ * Self-contained ESM module registered on window.__HERMES_PLUGIN_SDK__.
+ * Retained during the hermes dashboard deprecation window alongside desktop/plugin.js.
+ *
+ * Security invariants:
+ *   - Sealed, grace, and pending-deletion capsules display metadata only.
+ *   - Disallowed actions are omitted, not disabled.
+ *   - Local datetime-local values are converted to UTC ISO 8601 before POST /seal.
+ *   - Passphrases are sent only in POST JSON bodies and never persisted in DOM/storage.
+ */
 
-   Presentation uses the UI Kit (dist/ui-kit.js +
-   dist/ui-kit.css), loaded best-effort at the bottom of this
-   file. Every kit call has a local fallback, so the tab renders
-   correctly with or without the kit — the kit is an upgrade, not a
-   dependency. A 1-second tick keeps the countdowns live and picks up
-   the kit helpers as soon as they arrive. */
-(function () {
-  "use strict";
+(function registerTimeCapsuleTab() {
+  const sdk = window.__HERMES_PLUGIN_SDK__;
+  if (!sdk || typeof sdk.registerTab !== 'function') return;
 
-  var SDK = window.__HERMES_PLUGIN_SDK__;
-  var React = SDK.React;
-  var useState = SDK.hooks.useState;
-  var useEffect = SDK.hooks.useEffect;
-  var useCallback = SDK.hooks.useCallback;
-  var C = SDK.components;
-  var API = "/api/plugins/timecapsule";
-  var PLUGIN_NAME = "timecapsule";
+  const API_BASE = '/api/plugins/timecapsule';
 
-  function el(type, props) {
-    var children = Array.prototype.slice.call(arguments, 2);
-    return React.createElement.apply(React, [type, props].concat(children));
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'className') node.className = v;
+        else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        if (child === null || child === undefined || child === false) continue;
+        node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+      }
+    } else if (typeof children === 'string') {
+      node.textContent = children;
+    } else if (children instanceof Node) {
+      node.appendChild(children);
+    }
+    return node;
   }
 
-  /* ---- UI Kit, best-effort ------------------------------------
-     Derive the dist/ base URL from this entry script's own URL and
-     inject the kit script + stylesheet. If the host loads the entry in
-     a way that hides its URL, nothing loads and the local fallbacks
-     below render instead. The tab never hard-fails on a missing kit. */
-  function loadKit() {
-    try {
-      var base = null;
-      var cs = (typeof document !== "undefined") ? document.currentScript : null;
-      if (cs && cs.src) base = cs.src.slice(0, cs.src.lastIndexOf("/") + 1);
-      if (!base && typeof document !== "undefined" && document.scripts) {
-        for (var i = 0; i < document.scripts.length; i++) {
-          var src = document.scripts[i].src || "";
-          if (src.indexOf(PLUGIN_NAME) !== -1 && src.slice(-9) === "index.js") {
-            base = src.slice(0, src.lastIndexOf("/") + 1);
-            break;
+  async function api(path, opts) {
+    const res = await fetch(`${API_BASE}${path}`, {
+      headers: { 'Content-Type': 'application/json' },
+      ...opts,
+    });
+    const data = await res.json();
+    if (data && data.ok === false) throw new Error(data.error || 'Request failed');
+    return data;
+  }
+
+  function fmtUtc(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZoneName: 'short',
+    });
+  }
+
+  function progressRatio(startIso, endIso) {
+    if (!startIso || !endIso) return null;
+    const s = new Date(startIso).getTime();
+    const e = new Date(endIso).getTime();
+    if (Number.isNaN(s) || Number.isNaN(e) || e <= s) return null;
+    return Math.max(0, Math.min(100, Math.round(((Date.now() - s) / (e - s)) * 100)));
+  }
+
+  function conditionSummary(cap) {
+    const c = cap.condition || {};
+    if (c.type === 'date') return `Opens ${fmtUtc(c.date)}`;
+    if (c.type === 'silence') return `Opens after ${c.days}d of silence`;
+    if (c.type === 'manual') return cap.sealed_by ? `Manual release by ${cap.sealed_by}` : 'Manual release';
+    return 'Unknown';
+  }
+
+  function defaultLocalDatetime() {
+    const d = new Date(Date.now() + 7 * 86400 * 1000);
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function mount(container) {
+    const state = {
+      status: null,
+      capsules: [],
+      filter: 'all',
+      selectedId: null,
+      detail: null,
+      composerOpen: false,
+      notice: '',
+      error: '',
+    };
+
+    const root = el('div', { className: 'tc-root' });
+    container.innerHTML = '';
+    container.appendChild(root);
+
+    async function refresh() {
+      state.error = '';
+      try {
+        const [st, list] = await Promise.all([api('/status'), api('/capsules')]);
+        state.status = st;
+        state.capsules = list.capsules || [];
+      } catch (err) {
+        state.error = err.message || 'Unable to load Time Capsule vault.';
+      }
+      render();
+    }
+
+    async function inspect(id) {
+      state.selectedId = id;
+      state.detail = null;
+      state.error = '';
+      render();
+      try {
+        state.detail = await api(`/capsules/${encodeURIComponent(id)}`);
+      } catch (err) {
+        state.error = err.message || 'Inspection failed.';
+      }
+      render();
+    }
+
+    function renderGraceLadder(cap) {
+      const idx = cap.status === 'open' ? 2 : cap.status === 'grace' ? 1 : 0;
+      const labels = ['Sealed', `Grace (${cap.grace_days ?? 3}d)`, 'Open'];
+      return el(
+        'div',
+        { className: 'tc-ladder' },
+        labels.map((label, i) =>
+          el('span', { className: `tc-step ${i <= idx ? 'tc-step-active' : ''}` }, [
+            el('span', { className: 'tc-dot' }),
+            label,
+          ]),
+        ),
+      );
+    }
+
+    function renderComposer() {
+      const msg = el('textarea', { className: 'tc-input', rows: '4', placeholder: 'Message to seal (encrypted at rest)...', required: 'true' });
+      const label = el('input', { className: 'tc-input', type: 'text', placeholder: 'Public label (optional)', maxlength: '100' });
+      const author = el('input', { className: 'tc-input', type: 'text', placeholder: 'Author / sealer name (optional)' });
+      const cond = el('select', { className: 'tc-input' }, [
+        el('option', { value: 'date' }, 'Release on Date'),
+        el('option', { value: 'silence' }, 'Release after Silence'),
+        el('option', { value: 'manual' }, 'Manual Release Only'),
+      ]);
+      const dateInput = el('input', { className: 'tc-input', type: 'datetime-local', value: defaultLocalDatetime() });
+      const silenceInput = el('input', { className: 'tc-input', type: 'number', min: '1', max: '365', value: '30', placeholder: 'Silence days' });
+      const graceInput = el('input', { className: 'tc-input', type: 'number', min: '0', max: '30', value: '3', title: 'Grace days' });
+      const delInput = el('input', { className: 'tc-input', type: 'number', min: '1', max: '30', value: '7', title: 'Delete countdown days' });
+      const tagsInput = el('input', { className: 'tc-input', type: 'text', placeholder: 'Tags, comma-separated (optional)' });
+      const passInput = el('input', { className: 'tc-input', type: 'password', placeholder: 'Optional passphrase (never stored)' });
+
+      const condSlot = el('div', {}, [dateInput]);
+      cond.addEventListener('change', () => {
+        condSlot.innerHTML = '';
+        if (cond.value === 'date') condSlot.appendChild(dateInput);
+        else if (cond.value === 'silence') condSlot.appendChild(silenceInput);
+        else condSlot.appendChild(el('span', { className: 'tc-muted' }, 'Only the sealer can release.'));
+      });
+
+      const form = el('form', { className: 'tc-composer' }, [
+        el('div', { className: 'tc-grid-2' }, [label, author]),
+        msg,
+        el('div', { className: 'tc-grid-4' }, [cond, condSlot, graceInput, delInput]),
+        el('div', { className: 'tc-grid-2' }, [tagsInput, passInput]),
+        el('div', { className: 'tc-actions' }, [
+          el('button', { className: 'tc-btn tc-btn-primary', type: 'submit' }, 'Seal & Encrypt'),
+        ]),
+      ]);
+
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        try {
+          const body = {
+            message: msg.value,
+            label: label.value.trim(),
+            author: author.value.trim(),
+            release_condition: cond.value,
+            grace_days: Number(graceInput.value),
+            delete_days: Number(delInput.value),
+            tags: tagsInput.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+            passphrase: passInput.value || undefined,
+          };
+          if (cond.value === 'date') {
+            const dt = new Date(dateInput.value);
+            if (Number.isNaN(dt.getTime())) throw new Error('Invalid release date');
+            body.release_date = dt.toISOString();
+          } else if (cond.value === 'silence') {
+            body.silence_days = Number(silenceInput.value);
           }
+          const created = await api('/seal', { method: 'POST', body: JSON.stringify(body) });
+          state.composerOpen = false;
+          state.notice = `Sealed ${created.id} (${created.seal_mode} mode).`;
+          await refresh();
+          await inspect(created.id);
+        } catch (err) {
+          state.error = err.message || 'Sealing failed.';
+          render();
         }
+      });
+
+      return form;
+    }
+
+    function renderDetail() {
+      const d = state.detail;
+      if (!state.selectedId) {
+        return el('div', { className: 'tc-detail tc-muted' }, 'Select a capsule to inspect its seal metadata or decrypted contents.');
       }
-      if (!base) return;
-      if (!window.UiKit) {
-        var s = document.createElement("script");
-        s.src = base + "ui-kit.js";
-        s.async = true;
-        document.head.appendChild(s);
+      if (!d) return el('div', { className: 'tc-detail tc-muted' }, 'Loading…');
+
+      let contentBlock;
+      if (d.status !== 'open') {
+        contentBlock = el('div', { className: 'tc-sealed-box' },
+          d.status === 'grace'
+            ? `In grace until ${fmtUtc(d.grace_ends_at)}. Content stays encrypted until grace completes.`
+            : d.status === 'pending-deletion'
+              ? `Scheduled for permanent deletion at ${fmtUtc(d.delete_after)}.`
+              : 'Sealed. Content stays encrypted at rest until the release condition and grace period complete.');
+      } else if (d.requires_passphrase) {
+        const pInput = el('input', { className: 'tc-input', type: 'password', placeholder: 'Enter passphrase to decrypt' });
+        const pBtn = el('button', {
+          className: 'tc-btn tc-btn-primary',
+          type: 'button',
+          onClick: async () => {
+            try {
+              state.detail = await api(`/capsules/${encodeURIComponent(d.id)}/unlock`, {
+                method: 'POST',
+                body: JSON.stringify({ passphrase: pInput.value }),
+              });
+              state.error = '';
+              render();
+            } catch (err) {
+              state.error = err.message || 'Unlock failed.';
+              render();
+            }
+          },
+        }, 'Decrypt');
+        contentBlock = el('div', { className: 'tc-pass-box' }, [pInput, pBtn]);
+      } else {
+        contentBlock = el('pre', { className: 'tc-content' }, d.content || '');
       }
-      var link = document.createElement("link");
-      link.rel = "stylesheet";
-      link.href = base + "ui-kit.css";
-      document.head.appendChild(link);
-    } catch (e) { /* the kit is an upgrade, not a dependency */ }
-  }
 
-  function kit() { return (typeof window !== "undefined" && window.UiKit) || null; }
+      const authorField = el('input', { className: 'tc-input tc-author-inline', type: 'text', placeholder: 'Sealer name (if required)' });
+      const actionNodes = [];
+      if ((d.status === 'sealed' && d.condition && d.condition.type === 'manual') || d.status === 'grace') {
+        actionNodes.push(authorField);
+      }
+      if (d.status === 'sealed' && d.condition && d.condition.type === 'manual') {
+        actionNodes.push(el('button', {
+          className: 'tc-btn tc-btn-primary',
+          type: 'button',
+          onClick: async () => {
+            try {
+              await api(`/capsules/${encodeURIComponent(d.id)}/open`, {
+                method: 'POST',
+                body: JSON.stringify({ author: authorField.value.trim() }),
+              });
+              state.notice = `Updated ${d.id}.`;
+            } catch (err) {
+              state.notice = err.message;
+            }
+            await refresh();
+            await inspect(d.id);
+          },
+        }, 'Release into Grace'));
+      }
+      if (d.status === 'grace') {
+        actionNodes.push(el('button', {
+          className: 'tc-btn tc-btn-primary',
+          type: 'button',
+          onClick: async () => {
+            try {
+              await api(`/capsules/${encodeURIComponent(d.id)}/reseal`, {
+                method: 'POST',
+                body: JSON.stringify({ author: authorField.value.trim() }),
+              });
+              state.notice = `Re-sealed ${d.id}.`;
+              await refresh();
+              await inspect(d.id);
+            } catch (err) {
+              state.error = err.message;
+              render();
+            }
+          },
+        }, 'Re-seal Capsule'));
+      }
+      if (d.status === 'pending-deletion') {
+        actionNodes.push(el('button', {
+          className: 'tc-btn tc-btn-primary',
+          type: 'button',
+          onClick: async () => {
+            try {
+              await api(`/capsules/${encodeURIComponent(d.id)}/restore`, { method: 'POST', body: '{}' });
+              state.notice = `Restored ${d.id}.`;
+              await refresh();
+              await inspect(d.id);
+            } catch (err) {
+              state.error = err.message;
+              render();
+            }
+          },
+        }, 'Restore Capsule'));
+      } else {
+        actionNodes.push(el('button', {
+          className: 'tc-btn',
+          type: 'button',
+          onClick: async () => {
+            try {
+              await api(`/capsules/${encodeURIComponent(d.id)}/delete`, { method: 'POST', body: '{}' });
+              state.notice = `Scheduled deletion for ${d.id}.`;
+              await refresh();
+              await inspect(d.id);
+            } catch (err) {
+              state.error = err.message;
+              render();
+            }
+          },
+        }, 'Schedule Deletion'));
+      }
 
-  function timeAgo(iso) {
-    try { return SDK.utils.isoTimeAgo(iso); } catch (e) { return iso || "?"; }
-  }
-
-  /* Relative time: the kit's renderer when available (works without the
-     SDK), else the SDK's isoTimeAgo. */
-  function rel(iso, nowMs) {
-    var K = kit();
-    if (K) return K.relTime(iso, nowMs);
-    return timeAgo(iso);
-  }
-
-  /* Status pill: the kit's mapping when available, else the tab's own
-     dot rendering. Both return {text, className}. */
-  function pillFor(status) {
-    var K = kit();
-    if (K) return K.pill(status);
-    var text = status === "open" ? "open"
-      : status === "grace" ? "in grace"
-      : status === "pending-deletion" ? "pending deletion"
-      : "sealed";
-    var cls = status === "open" ? "timecapsule-dot-open"
-      : status === "grace" ? "timecapsule-dot-grace"
-      : status === "pending-deletion" ? "timecapsule-dot-dead"
-      : "timecapsule-dot-sealed";
-    return { text: "● " + text, className: cls };
-  }
-
-  /* Live countdown for a deadline: the kit's renderer when available
-     (ticks every second via the now state), else a plain relative time.
-     Returns {text, className} or null when there is no date. */
-  function countdownFor(iso, pastWord, nowMs) {
-    if (!iso) return null;
-    var K = kit();
-    if (K) {
-      var c = K.countdown(iso, pastWord, nowMs);
-      if (!c) return null;
-      return { text: c.text, className: c.className };
-    }
-    return { text: rel(iso, nowMs), className: "sf-countdown" };
-  }
-
-  /* Field validation: the kit's validator when available, else a small
-     local equivalent (required / maxLength / numeric range). Returns an
-     error string or null. */
-  function fieldError(value, rules) {
-    var K = kit();
-    if (K) return K.validateField(value, rules);
-    var label = rules.label || "This field";
-    var str = (value === null || value === undefined) ? "" : String(value);
-    if (rules.required && str.trim() === "") return label + " is required.";
-    if (rules.maxLength != null && str.length > rules.maxLength) {
-      return label + " must be ≤ " + rules.maxLength + " characters (now " + str.length + ").";
-    }
-    if (rules.min != null || rules.max != null) {
-      var n = Number(str.trim());
-      if (str.trim() === "" || isNaN(n)) return label + " must be a number.";
-      if (rules.min != null && n < rules.min) return label + " must be ≥ " + rules.min + ".";
-      if (rules.max != null && n > rules.max) return label + " must be ≤ " + rules.max + ".";
-    }
-    return null;
-  }
-
-  function toast(message, kind) {
-    var K = kit();
-    if (K) K.toast(message, kind);
-  }
-
-  function statusDot(status) {
-    if (status === "open") return "● open";
-    if (status === "grace") return "◐ in grace";
-    if (status === "pending-deletion") return "○ pending deletion";
-    return "● sealed";
-  }
-
-  function statusClass(status) {
-    if (status === "open") return "timecapsule-dot-open";
-    if (status === "grace") return "timecapsule-dot-grace";
-    if (status === "pending-deletion") return "timecapsule-dot-dead";
-    return "timecapsule-dot-sealed";
-  }
-
-  function conditionText(capsule, lastActivity, nowMs) {
-    var cond = capsule.condition || {};
-    if (cond.type === "date") {
-      var cd = countdownFor(cond.date, "arrived", nowMs);
-      return "Opens " + (cd ? cd.text : "after " + (cond.date || "?")) + " — " + (cond.date || "?");
-    }
-    if (cond.type === "silence") {
-      return "Opens after " + cond.days + " days of silence — last activity " +
-        (lastActivity ? rel(lastActivity, nowMs) : "never");
-    }
-    if (cond.type === "manual") {
-      return "Opens only when the sealer releases it" +
-        (capsule.sealed_by ? " — sealed by " + capsule.sealed_by : " — no sealer recorded");
-    }
-    return "Unknown condition";
-  }
-
-  function CapsulePage() {
-    var _a = useState(null), list = _a[0], setList = _a[1];
-    var _b = useState(null), detail = _b[0], setDetail = _b[1];
-    var _c = useState(null), statusData = _c[0], setStatusData = _c[1];
-    var _d = useState(""), error = _d[0], setError = _d[1];
-    var _e = useState(""), notice = _e[0], setNotice = _e[1];
-    var _f = useState(false), busy = _f[0], setBusy = _f[1];
-    var _g = useState(false), composing = _g[0], setComposing = _g[1];
-    var _h = useState(""), author = _h[0], setAuthor = _h[1];
-    var _i = useState(""), sealLabel = _i[0], setSealLabel = _i[1];
-    var _j = useState(""), sealMessage = _j[0], setSealMessage = _j[1];
-    var _k = useState("date"), sealCondition = _k[0], setSealCondition = _k[1];
-    var _l = useState(""), sealDate = _l[0], setSealDate = _l[1];
-    var _m = useState("7"), sealSilence = _m[0], setSealSilence = _m[1];
-    var _n = useState("3"), sealGrace = _n[0], setSealGrace = _n[1];
-    var _o = useState("7"), sealDelete = _o[0], setSealDelete = _o[1];
-    var _p = useState(""), sealAuthor = _p[0], setSealAuthor = _p[1];
-    /* 1-second tick: keeps the countdowns live and picks up the kit
-       helpers as soon as the kit script arrives. */
-    var _q = useState(Date.now()), nowMs = _q[0], setNowMs = _q[1];
-
-    var loadAll = useCallback(function () {
-      SDK.fetchJSON(API + "/capsules")
-        .then(function (d) { if (d.error) { setError(d.error); } else { setList(d); setError(""); } })
-        .catch(function (e) { setError(String(e && e.message || e)); });
-      SDK.fetchJSON(API + "/status")
-        .then(function (d) { if (!d.error) { setStatusData(d); } })
-        .catch(function () {});
-    }, []);
-
-    useEffect(function () { loadAll(); loadKit(); }, [loadAll]);
-    useEffect(function () {
-      var t = setInterval(loadAll, 30000);
-      return function () { clearInterval(t); };
-    }, [loadAll]);
-    useEffect(function () {
-      var t = setInterval(function () { setNowMs(Date.now()); }, 1000);
-      return function () { clearInterval(t); };
-    }, []);
-
-    function openDetail(capsuleId) {
-      SDK.fetchJSON(API + "/capsules/" + encodeURIComponent(capsuleId))
-        .then(function (d) {
-          if (d.error) { setError(d.error); }
-          else { setDetail(d); setError(""); setNotice(""); }
-        })
-        .catch(function (e) { setError(String(e && e.message || e)); });
+      return el('div', { className: 'tc-detail' }, [
+        el('div', { className: 'tc-row-between' }, [
+          el('h2', { className: 'tc-h2' }, `${d.id}${d.label ? ` — ${d.label}` : ''}`),
+          el('span', { className: `tc-badge tc-badge-${d.status}` }, d.status.toUpperCase()),
+        ]),
+        renderGraceLadder(d),
+        el('div', { className: 'tc-meta-grid' }, [
+          el('div', {}, `Condition: ${conditionSummary(d)}`),
+          el('div', {}, `Seal mode: ${d.seal_mode || 'vault'}`),
+          el('div', {}, `Sealed at: ${fmtUtc(d.sealed_at)}`),
+          el('div', {}, `Sealed by: ${d.sealed_by || 'unspecified'}`),
+        ]),
+        contentBlock,
+        el('div', { className: 'tc-actions' }, actionNodes),
+      ]);
     }
 
-    function refreshDetail(capsuleId) {
-      SDK.fetchJSON(API + "/capsules/" + encodeURIComponent(capsuleId))
-        .then(function (d) { if (!d.error) { setDetail(d); } else { setDetail(null); } })
-        .catch(function () {});
-    }
+    function render() {
+      root.innerHTML = '';
+      const st = state.status;
+      const counts = (st && st.counts) || { sealed: 0, grace: 0, open: 0, 'pending-deletion': 0 };
+      const clock = (st && st.clock) || {};
 
-    /* An action result is a refusal (shown as an error) unless it is the
-       manual-release transition into grace, which the engine reports as
-       a CapsuleError even though the release succeeded — that one is a
-       notice, not a failure. Every outcome also fires a toast. */
-    function handleActionResult(d, capsuleId, okLine) {
-      setBusy(false);
-      if (d.error) {
-        if (d.error.indexOf("released into grace") !== -1) {
-          setNotice(d.error); setError(""); toast(d.error, "notice");
-        } else {
-          setError(d.error); setNotice(""); toast(d.error, "error");
+      root.appendChild(el('div', { className: 'tc-header' }, [
+        el('div', {}, [
+          el('h1', { className: 'tc-h1' }, 'Time Capsule Vault'),
+          el('div', { className: 'tc-muted' }, st
+            ? `Store v${st.version} · ${st.cipher} · key: ${st.key_source} · ${st.total_capsules} capsule(s)`
+            : 'Encrypted messages for later — local-only.'),
+        ]),
+        el('div', { className: 'tc-actions' }, [
+          el('button', {
+            className: 'tc-btn tc-btn-primary',
+            type: 'button',
+            onClick: () => {
+              state.composerOpen = !state.composerOpen;
+              render();
+            },
+          }, state.composerOpen ? 'Close Composer' : '+ Seal Capsule'),
+          el('button', { className: 'tc-btn', type: 'button', onClick: () => void refresh() }, 'Refresh'),
+        ]),
+      ]));
+
+      if (clock.guard_active) {
+        root.appendChild(el('div', { className: 'tc-banner tc-banner-warn' }, [
+          el('span', {}, 'Clock-rollback guard active: time-gated releases are held until acknowledged.'),
+          el('button', {
+            className: 'tc-btn tc-btn-primary',
+            type: 'button',
+            onClick: async () => {
+              await api('/clock/acknowledge', { method: 'POST', body: '{}' });
+              state.notice = 'Clock-rollback hold cleared.';
+              await refresh();
+            },
+          }, 'Acknowledge Rollback'),
+        ]));
+      }
+      if (state.error) root.appendChild(el('div', { className: 'tc-banner tc-banner-err' }, state.error));
+      if (state.notice) root.appendChild(el('div', { className: 'tc-banner' }, state.notice));
+      if (state.composerOpen) root.appendChild(renderComposer());
+
+      const filters = [
+        ['all', `All (${state.capsules.length})`],
+        ['sealed', `Sealed (${counts.sealed || 0})`],
+        ['grace', `Grace (${counts.grace || 0})`],
+        ['open', `Open (${counts.open || 0})`],
+        ['pending-deletion', `Deleting (${counts['pending-deletion'] || 0})`],
+        ['deletions', `Ledger (${(st && st.deletions ? st.deletions.length : 0)})`],
+      ];
+      root.appendChild(el('div', { className: 'tc-filters' }, filters.map(([key, lbl]) =>
+        el('button', {
+          className: `tc-btn ${state.filter === key ? 'tc-btn-primary' : ''}`,
+          type: 'button',
+          onClick: () => {
+            state.filter = key;
+            render();
+          },
+        }, lbl),
+      )));
+
+      const listCol = el('div', { className: 'tc-list' });
+      if (state.filter === 'deletions') {
+        const dels = (st && st.deletions) || [];
+        if (!dels.length) listCol.appendChild(el('div', { className: 'tc-muted' }, 'No announced deletions recorded.'));
+        for (const d of dels) {
+          listCol.appendChild(el('div', { className: 'tc-card' }, [
+            el('div', { className: 'tc-row-between' }, [
+              el('strong', {}, `${d.id}${d.label ? ` · ${d.label}` : ''}`),
+              el('span', { className: 'tc-muted' }, fmtUtc(d.deleted_at)),
+            ]),
+            el('div', { className: 'tc-muted' }, `${d.reason || 'deleted'} · ${d.was_opened ? 'was opened' : 'never opened'}`),
+          ]));
         }
       } else {
-        var line = okLine || (d.note || "Done.");
-        setNotice(line); setError(""); toast(line, "success");
+        const items = state.filter === 'all' ? state.capsules : state.capsules.filter(c => c.status === state.filter);
+        if (!items.length) listCol.appendChild(el('div', { className: 'tc-muted' }, 'No capsules in this view.'));
+        for (const cap of items) {
+          const pct = cap.status === 'grace'
+            ? progressRatio(cap.grace_started_at, cap.grace_ends_at)
+            : cap.status === 'pending-deletion'
+              ? progressRatio(cap.pending_deletion_at, cap.delete_after)
+              : cap.condition && cap.condition.type === 'date'
+                ? progressRatio(cap.sealed_at, cap.condition.date)
+                : null;
+          const card = el('button', {
+            type: 'button',
+            className: `tc-card ${state.selectedId === cap.id ? 'tc-card-selected' : ''}`,
+            onClick: () => void inspect(cap.id),
+          }, [
+            el('div', { className: 'tc-row-between' }, [
+              el('strong', {}, `${cap.id}${cap.label ? ` · ${cap.label}` : ''}`),
+              el('span', { className: `tc-badge tc-badge-${cap.status}` }, cap.status.toUpperCase()),
+            ]),
+            el('div', { className: 'tc-muted' }, conditionSummary(cap)),
+            el('div', { className: 'tc-tags' }, [
+              el('span', {}, cap.seal_mode === 'passphrase' ? 'Passphrase' : 'Vault'),
+              ...(cap.tags || []).map(t => el('span', {}, `#${t}`)),
+            ]),
+            pct !== null ? el('div', { className: 'tc-bar' }, [el('div', { className: 'tc-bar-fill', style: `width:${pct}%` })]) : null,
+          ]);
+          listCol.appendChild(card);
+        }
       }
-      loadAll();
-      if (capsuleId) { refreshDetail(capsuleId); }
+
+      root.appendChild(el('div', { className: 'tc-split' }, [listCol, renderDetail()]));
     }
 
-    function postAction(path, body, capsuleId, okLine) {
-      if (busy) return;
-      setBusy(true);
-      setError(""); setNotice("");
-      SDK.fetchJSON(API + path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body || {}),
-      })
-        .then(function (d) { handleActionResult(d, capsuleId, okLine); })
-        .catch(function (e) { setBusy(false); setError(String(e && e.message || e)); toast(String(e && e.message || e), "error"); });
-    }
-
-    /* Live validation for the seal form, computed on every render from
-       the current field values. The Seal button is disabled while any
-       error exists, so the form cannot be submitted invalid. */
-    var sealErrors = {};
-    sealErrors.label = fieldError(sealLabel, { maxLength: 100, label: "Label" });
-    sealErrors.message = fieldError(sealMessage, { required: true, maxLength: 20000, label: "Message" });
-    if (sealCondition === "date") {
-      sealErrors.date = fieldError(sealDate, { required: true, label: "Release date" });
-    }
-    if (sealCondition === "silence") {
-      sealErrors.silence = fieldError(sealSilence, { min: 1, max: 365, label: "Silence days" });
-    }
-    sealErrors.grace = fieldError(sealGrace, { min: 0, max: 30, label: "Grace days" });
-    sealErrors.delete = fieldError(sealDelete, { min: 1, max: 30, label: "Delete countdown" });
-    var sealInvalid = Object.keys(sealErrors).some(function (k) { return sealErrors[k]; });
-
-    function submitSeal() {
-      if (!sealMessage.trim() || busy || sealInvalid) return;
-      var payload = {
-        message: sealMessage,
-        release_condition: sealCondition,
-        grace_days: parseInt(sealGrace, 10) || 0,
-        delete_days: parseInt(sealDelete, 10) || 7,
-        author: sealAuthor.trim(),
-        label: sealLabel.trim(),
-      };
-      if (sealCondition === "date") { payload.release_date = sealDate.trim() || undefined; }
-      if (sealCondition === "silence") { payload.silence_days = parseInt(sealSilence, 10) || 7; }
-      setBusy(true);
-      setError(""); setNotice("");
-      SDK.fetchJSON(API + "/seal", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      })
-        .then(function (d) {
-          setBusy(false);
-          if (d.error) { setError(d.error); setNotice(""); toast(d.error, "error"); return; }
-          var line = "Sealed " + d.id + " (" + d.status + ").";
-          setNotice(line); setError(""); toast(line, "success");
-          setSealMessage(""); setSealLabel(""); setSealDate("");
-          setComposing(false);
-          loadAll();
-        })
-        .catch(function (e) { setBusy(false); setError(String(e && e.message || e)); toast(String(e && e.message || e), "error"); });
-    }
-
-    var capsules = (list && list.capsules) || [];
-    var counts = (statusData && statusData.counts) || {};
-    var deletions = (statusData && statusData.deletions) || [];
-    var lastActivity = statusData && statusData.last_activity_at;
-
-    function pillEl(status) {
-      var p = pillFor(status);
-      return el("span", { className: p.className }, p.text);
-    }
-
-    function countdownEl(iso, pastWord) {
-      var c = countdownFor(iso, pastWord, nowMs);
-      if (!c) return null;
-      return el("span", { className: c.className }, c.text);
-    }
-
-    return el("div", { className: "timecapsule-page" },
-      el(C.Card, null,
-        el(C.CardHeader, null,
-          el(C.CardTitle, null, "☀️ Time Capsule"),
-          el("p", { className: "text-sm text-muted-foreground" },
-            "Sealed messages for later — metadata only until a capsule opens. " +
-            "The seal is access control, not cryptography: the content sits in plaintext in store.json, " +
-            "and this tab never shows the content of a sealed capsule. Seal intentions, messages, and plans — not credentials.")
-        ),
-        el(C.CardContent, null,
-          error ? el("p", { className: "timecapsule-error" }, error) : null,
-          notice ? el("p", { className: "timecapsule-notice" }, notice) : null,
-          el("div", { className: "timecapsule-row" },
-            el(C.Button, { onClick: function () { setDetail(null); loadAll(); } }, "Capsules"),
-            el(C.Button, { onClick: function () { setComposing(true); setDetail(null); } }, "Seal a capsule"),
-            el(C.Button, { onClick: loadAll }, "Refresh")
-          ),
-          el("div", { className: "timecapsule-row" },
-            el(C.Input, {
-              value: author, placeholder: "Acting as (author, e.g. hyperion)…",
-              onChange: function (e) { setAuthor(e.target.value); },
-            }),
-            el("span", { className: "text-sm text-muted-foreground" },
-              "Sealed: " + (counts.sealed || 0) + " · Grace: " + (counts.grace || 0) +
-              " · Open: " + (counts.open || 0) + " · Pending deletion: " + (counts["pending-deletion"] || 0) +
-              " · Deletions announced: " + (statusData ? statusData.deletions_announced : 0))
-          ),
-          detail
-            ? el("div", null,
-                el(C.Button, { onClick: function () { setDetail(null); } }, "← Back to capsules"),
-                el("h2", { className: "timecapsule-detail-title" }, detail.label || detail.id),
-                el("p", { className: "text-sm text-muted-foreground" },
-                  detail.id + " · sealed " + rel(detail.sealed_at, nowMs) +
-                  (detail.sealed_by ? " by " + detail.sealed_by : "")),
-                el("div", { className: "timecapsule-detail-grid" },
-                  el("div", null, el("strong", null, "Status: "), pillEl(detail.status)),
-                  el("div", null, el("strong", null, "Condition: "), conditionText(detail, lastActivity, nowMs)),
-                  detail.grace_ends_at
-                    ? el("div", null, el("strong", null, "Grace ends: "),
-                        countdownEl(detail.grace_ends_at, "expired"),
-                        el("span", { className: "text-sm text-muted-foreground" }, " (" + detail.grace_ends_at + ")"))
-                    : null,
-                  detail.delete_after
-                    ? el("div", null, el("strong", null, "Deleted after: "),
-                        countdownEl(detail.delete_after, "expired"),
-                        el("span", { className: "text-sm text-muted-foreground" }, " (" + detail.delete_after + ")"))
-                    : null,
-                  detail.opened_at
-                    ? el("div", null, el("strong", null, "Opened: "), rel(detail.opened_at, nowMs))
-                    : null,
-                  el("div", null, el("strong", null, "Grace: "), detail.grace_days + " day(s)")
-                ),
-                detail.content
-                  ? el("div", { className: "timecapsule-content" },
-                      el("h3", null, "Contents — released"),
-                      el("p", null, detail.content))
-                  : el("p", { className: "text-sm text-muted-foreground" },
-                      "Sealed — the content is not shown until this capsule opens."),
-                el("div", { className: "timecapsule-row" },
-                  detail.status === "sealed" && detail.condition && detail.condition.type === "manual"
-                    ? el(C.Button, {
-                        onClick: function () {
-                          postAction("/capsules/" + encodeURIComponent(detail.id) + "/open",
-                            { author: author.trim() }, detail.id,
-                            "Released " + detail.id + ".");
-                        },
-                        disabled: busy,
-                      }, busy ? "Releasing…" : "Release (as sealer)")
-                    : null,
-                  detail.status === "grace"
-                    ? el(C.Button, {
-                        onClick: function () {
-                          postAction("/capsules/" + encodeURIComponent(detail.id) + "/reseal",
-                            { author: author.trim() }, detail.id,
-                            "Re-sealed " + detail.id + ".");
-                        },
-                        disabled: busy,
-                      }, busy ? "Re-sealing…" : "Re-seal")
-                    : null,
-                  detail.status === "pending-deletion"
-                    ? el(C.Button, {
-                        onClick: function () {
-                          postAction("/capsules/" + encodeURIComponent(detail.id) + "/restore",
-                            {}, detail.id, "Restored " + detail.id + ".");
-                        },
-                        disabled: busy,
-                      }, busy ? "Restoring…" : "Restore")
-                    : null,
-                  detail.status !== "pending-deletion"
-                    ? el(C.Button, {
-                        onClick: function () {
-                          postAction("/capsules/" + encodeURIComponent(detail.id) + "/delete",
-                            {}, detail.id, "Deletion countdown started for " + detail.id + ".");
-                        },
-                        disabled: busy,
-                      }, busy ? "Deleting…" : "Delete (slow, announced)")
-                    : null
-                )
-              )
-            : el("div", null,
-                composing
-                  ? el("div", { className: "timecapsule-form" },
-                      el("div", null,
-                        el(C.Input, {
-                          value: sealLabel, placeholder: "Label (≤100 chars)…",
-                          onChange: function (e) { setSealLabel(e.target.value); },
-                          className: sealErrors.label ? "timecapsule-draft-invalid" : undefined,
-                        }),
-                        sealErrors.label ? el("p", { className: "timecapsule-field-error" }, sealErrors.label) : null
-                      ),
-                      el("div", null,
-                        el("textarea", {
-                          className: "timecapsule-draft" + (sealErrors.message ? " timecapsule-draft-invalid" : ""),
-                          rows: 4, value: sealMessage,
-                          placeholder: "The message for later…",
-                          onChange: function (e) { setSealMessage(e.target.value); },
-                        }),
-                        sealErrors.message ? el("p", { className: "timecapsule-field-error" }, sealErrors.message) : null
-                      ),
-                      el("div", { className: "timecapsule-row" },
-                        el("select", {
-                          className: "timecapsule-select", value: sealCondition,
-                          onChange: function (e) { setSealCondition(e.target.value); },
-                        },
-                          el("option", { value: "date" }, "Release on a date"),
-                          el("option", { value: "silence" }, "Release after silence"),
-                          el("option", { value: "manual" }, "Release manually (sealer only)")
-                        ),
-                        sealCondition === "date"
-                          ? el("div", null,
-                              el(C.Input, {
-                                type: "datetime-local", value: sealDate,
-                                onChange: function (e) { setSealDate(e.target.value); },
-                                className: sealErrors.date ? "timecapsule-draft-invalid" : undefined,
-                              }),
-                              sealErrors.date ? el("p", { className: "timecapsule-field-error" }, sealErrors.date) : null
-                            )
-                          : null,
-                        sealCondition === "silence"
-                          ? el("div", null,
-                              el(C.Input, {
-                                type: "number", value: sealSilence, min: 1, max: 365,
-                                onChange: function (e) { setSealSilence(e.target.value); },
-                                className: sealErrors.silence ? "timecapsule-draft-invalid" : undefined,
-                              }),
-                              sealErrors.silence ? el("p", { className: "timecapsule-field-error" }, sealErrors.silence) : null
-                            )
-                          : null
-                      ),
-                      el("div", { className: "timecapsule-row" },
-                        el("label", { className: "text-sm text-muted-foreground" }, "Grace days"),
-                        el("div", null,
-                          el(C.Input, {
-                            type: "number", value: sealGrace, min: 0, max: 30,
-                            onChange: function (e) { setSealGrace(e.target.value); },
-                            className: sealErrors.grace ? "timecapsule-draft-invalid" : undefined,
-                          }),
-                          sealErrors.grace ? el("p", { className: "timecapsule-field-error" }, sealErrors.grace) : null
-                        ),
-                        el("label", { className: "text-sm text-muted-foreground" }, "Delete countdown (days)"),
-                        el("div", null,
-                          el(C.Input, {
-                            type: "number", value: sealDelete, min: 1, max: 30,
-                            onChange: function (e) { setSealDelete(e.target.value); },
-                            className: sealErrors.delete ? "timecapsule-draft-invalid" : undefined,
-                          }),
-                          sealErrors.delete ? el("p", { className: "timecapsule-field-error" }, sealErrors.delete) : null
-                        ),
-                        el(C.Input, {
-                          value: sealAuthor, placeholder: "Sealed by (author)…",
-                          onChange: function (e) { setSealAuthor(e.target.value); },
-                        })
-                      ),
-                      el("div", { className: "timecapsule-row" },
-                        el(C.Button, { onClick: submitSeal, disabled: busy || sealInvalid }, busy ? "Sealing…" : "Seal it"),
-                        el(C.Button, { onClick: function () { setComposing(false); } }, "Cancel")
-                      )
-                    )
-                  : null,
-                el("div", { className: "timecapsule-grid" },
-                  capsules.length === 0
-                    ? el("p", { className: "text-sm text-muted-foreground" }, "No capsules yet. Seal one — the future will thank you.")
-                    : capsules.map(function (c) {
-                        var graceCd = c.grace_ends_at ? countdownFor(c.grace_ends_at, "expired", nowMs) : null;
-                        var deleteCd = c.delete_after ? countdownFor(c.delete_after, "expired", nowMs) : null;
-                        return el("div", {
-                          key: c.id, className: "timecapsule-card",
-                          onClick: function () { openDetail(c.id); },
-                        },
-                          el("div", { className: "timecapsule-card-head" },
-                            el("strong", null, c.label || c.id),
-                            el(C.Badge, null, c.id)
-                          ),
-                          el("div", { className: "timecapsule-card-line" }, pillEl(c.status)),
-                          el("div", { className: "timecapsule-card-line text-sm text-muted-foreground" },
-                            conditionText(c, lastActivity, nowMs)
-                          ),
-                          el("div", { className: "timecapsule-card-line text-sm text-muted-foreground" },
-                            "Sealed: " + rel(c.sealed_at, nowMs) + (c.sealed_by ? " by " + c.sealed_by : "")
-                          ),
-                          graceCd
-                            ? el("div", { className: "timecapsule-card-line" },
-                                el("span", { className: "text-sm text-muted-foreground" }, "Grace ends "),
-                                el("span", { className: graceCd.className }, graceCd.text))
-                            : null,
-                          deleteCd
-                            ? el("div", { className: "timecapsule-card-line" },
-                                el("span", { className: "text-sm text-muted-foreground" }, "Deleted "),
-                                el("span", { className: deleteCd.className }, deleteCd.text))
-                            : null
-                        );
-                      })
-                )
-              ),
-          el("div", { className: "timecapsule-log" },
-            el(C.Card, null,
-              el(C.CardHeader, null, el(C.CardTitle, null, "Deletions announced")),
-              el(C.CardContent, null,
-                deletions.length === 0
-                  ? el("p", { className: "text-sm text-muted-foreground" }, "Nothing deleted yet. When a deletion countdown ends, the announcement lives here permanently.")
-                  : deletions.slice().reverse().map(function (entry) {
-                      return el("div", { key: entry.id, className: "timecapsule-log-entry" },
-                        el("span", null, entry.id + " · " + (entry.label || "(no label)")),
-                        el("span", { className: "text-sm text-muted-foreground" },
-                          " deleted " + rel(entry.deleted_at, nowMs) + " · " + entry.reason)
-                      );
-                    })
-              )
-            )
-          ),
-          el("p", { className: "text-sm text-muted-foreground" },
-            "No action button appears for anything a capsule's state does not allow: a sealed date or silence capsule has no Release button until its condition arrives; a capsule in grace can be re-sealed, not opened early. The tab reads the same store.json the tools use — there is no second copy of the state.")
-        )
-      )
-    );
+    void refresh();
   }
 
-  window.__HERMES_PLUGINS__.register("timecapsule", CapsulePage);
+  sdk.registerTab({
+    id: 'timecapsule',
+    label: 'Time Capsule',
+    icon: 'Clock',
+    mount,
+  });
 })();

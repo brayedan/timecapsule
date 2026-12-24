@@ -1,144 +1,83 @@
 # hermes-timecapsule
 
-Sealed messages for later. Seal a note so it cannot be read until its
-release condition is met — a date, N days of silence, or the sealer's
-explicit release — with a grace ladder and slow, announced deletion.
+Cryptographically sealed messages for later — a local-first [Hermes Agent](https://hermesagent.com) plugin.
 
-## What it is
+Seal notes and small file attachments encrypted at rest until a release condition is met:
 
-One capability: **a message you cannot read until it is time.** The
-agent seals a message, picks how it releases, and the plugin enforces
-the wait. Release runs through a grace period first, so the sealer gets
-a last chance to change their mind. Deletion is slow (a countdown, not
-an instant) and announced (a permanent record, not a silent wipe).
+- **Date** (`date`): opens after a UTC ISO 8601 timestamp.
+- **Silence** (`silence`): opens after *N* days (1–365) with no mutating activity on the store (dead-man's switch).
+- **Manual** (`manual`): opens only when the original sealer explicitly releases it.
 
-## The tools
+Every capsule follows a **grace ladder** (`sealed → grace → open`) so the sealer can re-seal an accidental or premature trigger before the payload becomes readable, and **slow, announced deletion** (`pending-deletion → purged + permanent deletion ledger entry`) so nothing vanishes silently.
 
-| Tool | What it does |
-| --- | --- |
-| `timecapsule_seal` | Seal a message. Condition: `date` (ISO date), `silence` (N days of no activity), or `manual` (only the sealer releases it). `grace_days` (default 3, 0 = open immediately once the condition is met), `delete_days` (default 7). |
-| `timecapsule_list` | Metadata ONLY — id, label, sealed-at, condition, status. Content is never shown. |
-| `timecapsule_open` | Returns the content only if the condition is met and grace has ended. Otherwise refuses honestly and says why and what remains. |
-| `timecapsule_delete` | Starts the deletion countdown (default 7 days). The capsule can be restored while the countdown runs. |
-| `timecapsule_restore` | Brings a pending-deletion capsule back to sealed. The release condition still applies. |
-| `timecapsule_reseal` | Re-seals a capsule in grace, back to sealed. Only the sealer, only during grace. |
-| `timecapsule_status` | Counts by status, the permanent deletion-announcement log, last activity (the silence clock). No content. |
+Zero external Python dependencies (stdlib only). Zero network calls. Local-only.
 
-## Release conditions
+## What's in v0.2.0
 
-- **date** — open after a date/time (UTC, ISO 8601, e.g. `2026-11-11T15:00:00Z`).
-- **silence** — open after N days with no activity on the store
-  (dead-man's-switch flavour). Activity = seal, open, delete, restore,
-  reseal. Listing and status are read-only and do not reset the clock.
-  A refused open attempt *is* activity — checking on a silent capsule
-  proves you are still there. The silence clock is store-wide: sealing
-  any capsule resets the clock for every silence capsule. The store's
-  clock high-water mark is recorded with each write; a backward clock
-  jump is logged and visible in `timecapsule_status`, never fatal.
-- **manual** — only the sealer can release it, by calling open. Seal
-  with an `author` if you want this gate to mean something; a capsule
-  sealed with no author can be released by anyone who calls open.
+- **Authenticated Encryption at Rest (`hmac-sha256-ctr-etm-v1`)**: Stdlib-only Encrypt-then-MAC AEAD with HKDF-SHA256 key derivation, per-capsule 256-bit DEKs, and AAD binding `{id, condition, sealed_at, sealed_by, seal_mode}` so tampering with a capsule's release date fails authentication.
+- **Two Honest Seal Modes**:
+  - `vault` (default): per-capsule DEK wrapped by a 256-bit store master key (`TIMECAPSULE_MASTER_KEY` or `0o600` `.timecapsule.key`). Zero plaintext in `store.json` while keeping autonomous date/silence opening possible.
+  - `passphrase`: per-capsule DEK wrapped by `hashlib.scrypt` (PBKDF2-SHA256 fallback). The passphrase is never stored; protects confidentiality even against a local reader with access to both `store.json` and `.timecapsule.key`.
+- **Automatic v1 → v2 Migration**: Existing v0.1.x plaintext stores upgrade atomically on first write (or via `/timecapsule migrate`), keeping a `0o600` backup (`store.json.v1.bak`).
+- **Native Hermes Desktop & Webapp UI (`desktop/plugin.js`)**: Unified package shipping a zero-build ESM Desktop plugin alongside the shared FastAPI backend (`dashboard/plugin_api.py`) and legacy `dashboard/dist/` tab.
+- **Hard Clock-Rollback Guard**: Backward system clock jumps > 5 minutes hold time-gated releases until a human operator acknowledges the rollback via `/timecapsule ack-clock` or the Desktop UI banner.
+- **Tags, Encrypted Attachments, Open-Only Search, and Checksummed Export/Import**: Up to 8 public tags, up to 5 encrypted attachments (256 KiB each, 512 KiB total), search restricted strictly to `open` capsules, and SHA-256-verified JSON bundle export/import.
 
-## The grace ladder
-
-When a release condition is met, the capsule enters **grace** for
-`grace_days`. Grace starts at the first operation that observes the
-condition met, not at the condition time itself. During grace the
-sealer can re-seal it (back to sealed) or delete it. After grace it
-becomes **open**. `grace_days=0` opens immediately once the
-condition is met. Re-sealing a date capsule whose date has already
-passed restarts its grace window on the next observation.
-
-## Deletion is slow and announced
-
-`timecapsule_delete` does not delete. It marks the capsule
-pending-deletion for `delete_days`. During the countdown it can be
-restored. When the countdown ends, the capsule is removed and a
-permanent entry is written to the deletion log
-(`deletions[]` in `store.json`), visible in `timecapsule_status`.
-Each announcement records the sealer, the sealed date, when the
-deletion countdown started, whether the capsule was ever opened, and
-its release condition. Deleted ids are never reused.
-
-## What the seal is — and is not
-
-**The seal is access control, not cryptography.** The store holds
-content in plaintext in one JSON file (`store.json` in the plugin's
-data directory), and the code paths enforce who can read it and when.
-Anyone with direct filesystem access to the store file can read it.
-Do not seal anything that must survive a hostile reader of your own
-disk. See `SECURITY.md` for the full threat model.
-
-## Install
-
-```powershell
-# From the Hermes plugins directory on the machine running Hermes:
-hermes plugins validate timecapsule
-hermes plugins doctor timecapsule
-hermes plugins enable timecapsule
-```
-
-Run `validate` from the plugins directory — it resolves the plugin
-name relative to the current directory. No dependencies, no network,
-no credentials, no privileged capabilities. Stdlib only.
-
-Config (optional): `timecapsule_root` — directory holding `store.json`.
-Empty = the plugin's own data directory
-(`plugin-data/timecapsule/`).
-
-## Limits
-
-Message ≤ 20,000 chars, label ≤ 100 chars, at most 100 capsules,
-grace 0–30 days, deletion countdown 1–30 days, silence 1–365 days.
-
-## Tests
+## Installation
 
 ```bash
-python -m unittest discover -s tests -v
+hermes plugins install https://github.com/brayedan/timecapsule
 ```
 
-42 tests, stdlib `unittest` (no pytest — keeps the stdlib-only
-doctrine). A fake clock drives the time-dependent behaviour, so the
-suite runs in milliseconds instead of days. Python 3.9+;
-`datetime.fromisoformat` accepts more ISO forms on 3.11+, but the
-documented formats (date-only, `Z`, `+HH:MM`, fractional seconds) are
-normalized so they work on every supported version — CI runs 3.9–3.13.
+Enable the plugin in `~/.hermes/config.yaml`:
+
+```yaml
+plugins:
+  enabled:
+    - timecapsule
+  entries:
+    timecapsule:
+      settings:
+        timecapsule_root: ""        # optional custom store directory
+        strict_clock_guard: true    # hold time-gated releases on clock rollback
+```
+
+Optional: supply a 64-character hex 256-bit master key via `TIMECAPSULE_MASTER_KEY` (or the `master_key` secret setting in `config.yaml`) instead of an auto-generated `.timecapsule.key` file.
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `timecapsule_seal` | Seal a message (and optional tags, passphrase, attachments) under `date`, `silence`, or `manual`. |
+| `timecapsule_list` | List capsule metadata (never content). Filter by `status`, `tag`, or metadata `query`. |
+| `timecapsule_open` | Open an `open` capsule or release a `manual` capsule into grace. |
+| `timecapsule_reseal` | Pull a capsule in `grace` back to `sealed` (sealer only). |
+| `timecapsule_delete` | Start a slow, announced deletion countdown (`1..30` days). |
+| `timecapsule_restore` | Cancel a pending deletion and return the capsule to `sealed`. |
+| `timecapsule_status` | Show store version, cipher, counts, clock guard state, and deletion ledger. |
+| `timecapsule_search` | Full-text search across `open` capsules only (zero search-oracle leak). |
+| `timecapsule_export` | Export one or all `open` capsules as a SHA-256-checksummed JSON bundle. |
+| `timecapsule_import` | Import a validated export bundle with fresh monotonic IDs. |
+
+## Slash Command
+
+```text
+/timecapsule status
+/timecapsule list [sealed|grace|open|pending-deletion]
+/timecapsule ack-clock
+/timecapsule migrate
+```
+
+## Development & Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+MIT
 
 ## Demo
 
-`demo-script.md` — a <90s script: seal a capsule, try to open it
-early (refused), release it, open it, then delete a second capsule
-and show the announcement.
-
-## Dashboard tab
-
-**Time Capsule** (path `/timecapsule`) — the human
-experience layer, reading the same `store.json` the tools use. No
-second copy of the state.
-
-- A capsule list: label, status, sealed date, release condition, and
-  the grace / deletion countdown where one is running.
-- A detail view: metadata for sealed capsules; the content only for
-  capsules whose status is **open**. A sealed capsule's content is
-  never shown on the tab.
-- A seal form: label, message, condition (date / silence / manual),
-  grace days, deletion countdown, author.
-- Actions the state allows, and only those: **Release** on a sealed
-  manual capsule (as the sealer), **Re-seal** in grace, **Restore**
-  while pending deletion, **Delete** (slow, announced). No Release
-  button on a sealed date or silence capsule whose condition has not
-  arrived.
-- Status counts and the permanent deletion-announcement log.
-
-**The seal is access control, not cryptography** — the tab states
-this on its face. The content sits in plaintext in `store.json`; the
-tab enforces who can read it and when, the same as the tools. See
-`SECURITY.md`.
-
-## Known gaps (v0.1.1)
-
-- **No encryption.** See "What the seal is" above. A crypto-sealed
-  v0.2.0 (per-capsule key, sealed blob) is a real follow-up, not a
-  claim made here.
-- **No hooks.** Nothing fires on release; the agent polls with
-  `timecapsule_list` / `timecapsule_status`.
+`python demo/run_demo.py` replays the four demo beats (seal, early-open refused, release, announced deletion) deterministically with an injected clock — no network, no model. The recording script is `demo-script.md`.
